@@ -704,7 +704,59 @@ companion service tails it, pipes it into `ffmpeg`, and republishes it as RTSP t
   exist, so any card that keeps polling it fills the HA log with 404 / timeout / EOF errors. A
   card with a `visibility` condition on the live switch is *removed from the page* while hidden,
   so it makes no requests at all. That's cleaner than filtering the log, which would also hide a
-  real failure.
+  real failure. (It isn't the whole story, though: see the orphan stream below.)
+
+### Gotcha — protect the relay with the firewall, not an RTSP password
+
+The first version put a username and password on go2rtc's RTSP server, and the `generic` camera
+carried them. That looks safer but isn't: HA's `ffmpeg` sends them as **Basic auth, in clear**, on
+every connection. An IDS watching the LAN flagged it within minutes
+(`ET INFO Outgoing Basic Auth Base64 HTTP Password detected unencrypted`), so anyone able to sniff
+the LAN could read the password.
+
+What actually protects the stream is the host firewall: the RTSP port accepts connections from the
+Home Assistant host only, and the publisher runs on the relay host itself.
+
+```text
+# nftables, input chain of the relay host (policy drop)
+iif "lo" accept
+ip saddr <home-assistant-ip> tcp dport 8554 accept
+```
+
+go2rtc lets `127.0.0.1` through without credentials anyway, so the companion service never needed
+them. With the password gone from both go2rtc and the HA camera, there is nothing secret on the
+wire and the IDS stays quiet.
+
+### Testing the camera without calling the door
+
+HA's options dialog for a `generic` camera **tests the stream before saving**. Outside a call the
+stream doesn't exist, so any change to the camera (removing the password, for instance) is refused.
+Calling the door station just to edit a setting is overkill. Publish a test pattern to the same
+relay path instead, from the relay host:
+
+```text
+timeout 180 ffmpeg -nostdin -re -f lavfi -i testsrc=size=640x360:rate=10 \
+  -c:v libx264 -preset ultrafast -tune zerolatency -g 10 -pix_fmt yuv420p \
+  -rtsp_transport tcp -f rtsp rtsp://127.0.0.1:8554/portier
+```
+
+Keep `-g 10`. With x264's default keyframe interval the first keyframe arrives after ~25 s, and HA's
+HLS output waits for it, which looks like a hang. While the pattern runs, the camera can be saved,
+and `/api/camera_proxy/<camera entity>` returns a frame of the pattern. That proves the whole HA
+chain without a ring.
+
+### Gotcha — an orphan stream that retries forever
+
+Once *something* has opened the camera while the relay has no stream, HA's `stream` worker keeps
+retrying. go2rtc answers each attempt with `streams: unknown error`, and the retry delay grows to
+about 19 minutes but never stops. It was measured running for 18 hours, until a restart of Home
+Assistant ended it.
+
+The card is hidden outside a call, so it isn't the usual trigger. The trigger that time is not
+identified: there was no live call and no ring, and no script touched the camera at that minute.
+This is still open.
+The loop is noise rather than a risk, now that there's no password left to leak, but it is worth
+knowing about before reading a 404 in the log as a broken relay.
 
 ### Gotcha — mixed timestamps make HA drop the video
 

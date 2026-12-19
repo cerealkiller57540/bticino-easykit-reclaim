@@ -55,7 +55,9 @@ service/
 - An MQTT broker with an **ACL** on `bticino/portier/cmd` (see §9: that topic drives a relay).
 - For the live view only: [go2rtc](https://github.com/AlexxIT/go2rtc) on the same host, with an empty
   stream named `portier` that accepts RTSP publishing on `127.0.0.1:8554`. In Home Assistant, a
-  `generic` camera points at that stream.
+  `generic` camera points at that stream. Leave the RTSP server **without a password** and restrict
+  port 8554 to the Home Assistant host with the firewall instead. A password would travel in clear
+  (Basic auth) on every connection. See §10 of the main README.
 - systemd ≥ 250 with `systemd-creds` and a TPM2 if you want the sealed credentials below. The
   bench mode reads the secrets through [`rbw`](https://github.com/doy/rbw) instead.
 
