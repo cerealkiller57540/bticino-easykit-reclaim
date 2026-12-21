@@ -2,7 +2,7 @@
 """Always-on SIP endpoint for a BTicino EasyKit door station.
 
 Stays registered (REGISTER) through pjsua (mbedTLS 3.6, static ECDH, mutual TLS) and
-publishes "ring" on MQTT for every incoming INVITE, i.e. "someone rang". Home Assistant
+publishes "ring" on MQTT for every new incoming call, i.e. "someone rang". Home Assistant
 creates the binary_sensor through MQTT discovery; off_delay brings it back to "off".
 
 Two sources of secrets, the rest of the code is the same:
@@ -87,8 +87,10 @@ OPEN_TARGETS = SITE["open_targets"]
 # forced recvonly). The door answers sendrecv -> the stream is ACTIVE, video arrives, the AVI
 # fills, with NO firewall rule needed. Incoming rings behave as before: the auto-answer
 # 183 + DEVADDR are injected on the OUTGOING offer only (btck_uas marks incoming UAS).
-PJSUA = os.path.expanduser("~/bticino-proof/pjsua-btck-avi-sendrecv")
-PJSUA_SHA16 = "83a40e4fec813b4d"
+# -r2 = -sendrecv + AVI recorded at the panel's native 400x288 (320x240 before), AVI audio
+# limited to the call that owns the file, rotation retried when a call comes in.
+PJSUA = os.path.expanduser("~/bticino-proof/pjsua-btck-2.18-r2")
+PJSUA_SHA16 = "544e577aa4c301ce"
 PJSUA_FALLBACK = os.path.expanduser(
     "~/bticino-proof/pjproject/pjsip-apps/bin/pjsua-x86_64-pc-linux-gnu"
 )
@@ -99,11 +101,11 @@ CFG_PATH = os.path.join(RUN_DIR, "pjsua.cfg")
 
 REG_TIMEOUT = 3600       # requested Expires; the door station may grant less
 STARTUP_GRACE = 180.0    # grace period before concluding "cannot register"
-DEBOUNCE_S = 8.0         # one INVITE + its retransmissions => a single publication
+DEBOUNCE_S = 2.0         # double press; retransmissions never reach on_incoming_call
 
-RING_RE = re.compile(
-    r"Incoming call for account|Incoming Request msg INVITE|RX \d+ bytes Request msg INVITE"
-)
+# Printed once per NEW call by on_incoming_call: a re-INVITE inside an established call
+# or a retransmission does not print it, unlike the "RX ... Request msg INVITE" lines.
+RING_RE = re.compile(r"Incoming call for account")
 REG_OK_RE = re.compile(r"registration success|200/REGISTER|200 \(Registration successful\)")
 REG_IN_RE = re.compile(r"re-?register\w* in (\d+)", re.I)   # "will re-register in N seconds"
 REG_FAIL_RE = re.compile(
@@ -129,7 +131,7 @@ END_MSG = "--end msg--"
 REP_DIR = os.path.expanduser("~/bticino-proof/repondeur")
 REP_PLAY = REP_DIR + "/annonce_prod.wav"     # 16 kHz mono s16, silence at head and tail
 REP_REC = os.path.join(RUN_DIR, "repondeur_rec.wav")   # ONE file for all calls
-REP_ANSWER_S = 20.0
+REP_ANSWER_S = 10.0
 REP_MSG_S = 30.0
 # The pjmedia WAV writer buffers up to 4000 bytes: they belong to the previous
 # call and are flushed at the start of the next one -> skip them.
@@ -144,7 +146,7 @@ T_REP_DISCO = "homeassistant/switch/bticino_repondeur/config"
 REP_PORT_RE = re.compile(r"^Port #(\d+)\[")
 # Temporary diagnostic: pjsua output logged during an answering-machine call.
 # SIP/SDP excluded (SRTP keys), video renderer noise excluded, volume capped.
-REP_DIAG = True
+REP_DIAG = False
 REP_DIAG_MAX = 500
 REP_DIAG_SKIP = re.compile(r"vid_port|Unexpected frame|Video device id=|^[a-z]=|^[A-Za-z-]+: |^SIP/2\.0|^[A-Z]+ sips?:|inline:")
 REP_OPTS = []
@@ -159,6 +161,7 @@ T_LIVE_STATE = "bticino/live/state"      # retained for HA; never read back here
 T_LIVE_DISCO = "homeassistant/switch/bticino_live/config"
 CALL_STALE_S = 300.0      # a call id with no new state for this long is a ghost
 LIVE_MAX_S = 180.0        # hard cap on a live (hangs up even if nothing else closes it)
+LIVE_BIND_S = 10.0        # no CALLING this long after the "m" = pjsua made no call
 # pjsua call states (pjsua_app.c on_call_state): every state except DISCONNECTED goes
 # through "Call N state changed to <STATE>"; the end through "Call N is DISCONNECTED [reason=...]".
 CALL_STATE_RE = re.compile(r"Call (\d+) state changed to (\w+)")
@@ -168,10 +171,16 @@ CALL_DISC_RE = re.compile(r"Call (\d+) is DISCONNECTED")
 # you expect. Measured: "-ss 2.5" => frame ~37 = visitor already out of frame;
 # frame 10 (~4 s after the 183) = visitor well framed. n starts at 0.
 JPEG_FRAME = "10"
-# Timing instrumentation (OFF by default: zero production impact). Set to "1" in
-# the service environment for ONE measurement ring, then remove.
+# Early photo: the growing AVI is read from its start and piped to ffmpeg while the
+# visitor is still there. Raw I420: frame 10 lies within the first ~1.3 MB at 320x240
+# and ~2 MB at 400x288 (audio included).
+EARLY_MIN_B = 1_200_000
+EARLY_MAX_B = 6_000_000
+EARLY_POLL_S = 0.5
+EARLY_MAX_S = 25.0
+# Keeps the AVIs (OFF by default). Set to "1" in the service environment for ONE
+# measurement ring, then remove.
 DEBUG_KEEP = os.environ.get("BTCK_DEBUG_KEEP", "") == "1"
-FFPROBE = os.environ.get("BTCK_FFPROBE", "/usr/bin/ffprobe")
 # Debug AVIs on DISK (not RUN_DIR = tmpfs, wiped on restart), keeps the last N.
 DEBUG_DIR = os.environ.get("BTCK_DEBUG_DIR", os.path.expanduser("~/bticino-proof/avi_debug"))
 DEBUG_KEEP_N = 10
@@ -255,11 +264,42 @@ class State:
         # --- Live "see the entrance" ---
         self.live_on = False        # live is requested/active (published as the switch)
         self.live_call = None       # call id of the current live call (None = none)
-        self.live_alive = False     # True between the "m" and the live's DISCONNECTED
-        self.live_cap = None        # LIVE_MAX_S cap Timer (cancel on exit)
+        self.live_alive = False     # True between the "m" and the hang-up or DISCONNECTED
+        self.live_stop_req = False  # OFF received before the call id was known
+        self.live_gen = 0           # one number per live: a late timer must not hit the next one
+        self.live_timers = []       # LIVE_MAX_S and LIVE_BIND_S timers of the current live
         self.live_last = 0.0        # monotonic() of the last toggle (debounce)
         self.calls = {}             # live call id -> monotonic() of the last state seen
                                     # (guard: no live while a ring is up)
+
+
+class Ring:
+    """One incoming call, from "Incoming call" to its DISCONNECTED."""
+
+    def __init__(self, cid):
+        self.cid = cid              # pjsua call id (None until a state line gives it)
+        self.t = time.monotonic()
+        # Same text in the outcome and in the photo event: HA matches the two on it.
+        self.debut = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+        self.cancelled = False      # CANCEL received: the outcome comes from its Reason
+        self.answered = False       # taken by the answering machine
+        self.done = threading.Event()   # DISCONNECTED seen
+
+
+def pj_write(state, text):
+    """Writes to the pjsua console in ONE call: a command and its argument must not be
+    separated by another thread. False if pjsua is gone (an exception here would kill
+    the MQTT thread that called us)."""
+    proc = state.proc
+    if proc is None or proc.poll() is not None:
+        return False
+    try:
+        with state.stdin_lock:
+            proc.stdin.write(text)
+            proc.stdin.flush()
+        return True
+    except (OSError, ValueError):
+        return False
 
 
 def load_vault():
@@ -340,7 +380,7 @@ def prepare_runtime():
         "--use-srtp=2", "--srtp-secure=1",
         "--video", "--vcapture-dev=2", "--vrender-dev=3",
         f"--rec-avi={os.path.join(RUN_DIR, 'rx.avi')}",
-        "--rec-avi-size=200000000",   # BYTES (200 MB); 200 would mean 200 bytes = 0 frames
+        "--rec-avi-size=400000000",   # BYTES: 180 s of raw 400x288 at 10 fps = 311 MB
         "--auto-rec-avi",
         "--rec-avi-audio",            # PCM track of the call in the AVI (live audio)
     ] if CAPTURE_ON else []
@@ -450,14 +490,14 @@ def classify_call(dur, reason):
     return ("decroche_ailleurs" if dur < ANSWERED_MAX_S else "manque"), "duree"
 
 
-def publish_call(cli, ring_wall, dur, reason):
+def publish_call(cli, debut, dur, reason):
     issue, methode = classify_call(dur, reason)
     payload = {
         "issue": issue,
         "methode": methode,
         "duree_s": round(dur, 1),
         "raison": reason or "",
-        "debut": time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(ring_wall)),
+        "debut": debut,
     }
     cli.publish(T_CALL, json.dumps(payload), qos=1, retain=True)
     log(f"call: {issue} ({methode}, {dur:.1f} s, reason={reason or '-'})")
@@ -548,14 +588,14 @@ def publish_repondeur_switch(cli):
     cli.publish(T_REP_DISCO, json.dumps(disco), qos=1, retain=True)
 
 
-def publish_call_rep(cli, ring_wall, dur):
+def publish_call_rep(cli, debut, dur):
     # No CANCEL arrives when we are the ones answering: the outcome is published here.
     payload = {
         "issue": "repondu_poste",
         "methode": "repondeur",
         "duree_s": round(dur, 1),
         "raison": "",
-        "debut": time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(ring_wall)),
+        "debut": debut,
     }
     cli.publish(T_CALL, json.dumps(payload), qos=1, retain=True)
     log(f"call: repondu_poste (answering machine, {dur:.1f} s)")
@@ -569,7 +609,7 @@ def rep_worker(cli, q):
         item = q.get()
         if item is None:
             return
-        start, end, ring_wall = item
+        start, end, debut = item
         try:
             with open(REP_REC, "rb") as fh:
                 fh.seek(start)
@@ -591,7 +631,7 @@ def rep_worker(cli, q):
             payload = {
                 "ogg_b64": base64.b64encode(r.stdout).decode("ascii"),
                 "duree_s": round(secs, 1),
-                "debut": time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(ring_wall)),
+                "debut": debut,
             }
             cli.publish(T_REP_MSG, json.dumps(payload), qos=1, retain=False)
             log(f"answering machine: message published ({secs:.1f} s, {len(r.stdout)} B ogg)")
@@ -655,14 +695,9 @@ def send_open(state, target):
     }
     nl = chr(10)
     line = "i" + nl + SIP_DIY + nl + json.dumps(payload, separators=(",", ":")) + nl
-    with state.lock:
-        proc = state.proc
-    if proc is None or proc.poll() is not None:
+    if not pj_write(state, line):
         log("open command: pjsua not running -> ignored")
         return
-    with state.stdin_lock:
-        proc.stdin.write(line)
-        proc.stdin.flush()
     log(f"MESSAGE {'light' if light else 'lock'}.setStatus sent (target={target})")
 
 
@@ -688,16 +723,27 @@ def publish_live_switch(cli):
     cli.publish(T_LIVE_DISCO, json.dumps(disco), qos=1, retain=True)
 
 
+def live_clear(state):
+    """Forgets the current live and cancels its timers. Caller holds state.lock."""
+    for t in state.live_timers:
+        t.cancel()
+    state.live_timers = []
+    state.live_call = None
+    state.live_alive = False
+    state.live_on = False
+    state.live_stop_req = False
+
+
 def live_start(cli, state):
     """Starts the outgoing "see the entrance" call. Refused if a call (ring/answering
     machine) is already up, if live is already active, or if pjsua is missing. The call
     becomes current_call, so "h" (live_stop) hangs it up. LIVE_MAX_S is the last resort."""
     now = time.monotonic()
+    refused = None
     with state.lock:
-        proc = state.proc
         if now - state.live_last < 2.0:      # toggle debounce
             return
-        if state.live_on or state.live_alive:
+        if state.live_alive:
             log("live: already active -> ignored")
             return
         # A missed DISCONNECTED would leave a ghost id that refuses live forever.
@@ -706,144 +752,184 @@ def live_start(cli, state):
         if state.live_call is not None and state.live_call not in state.calls:
             state.live_call = None
         if state.calls or state.live_call is not None:
-            log("live: a call is in progress -> refused (the doorbell must stay reachable)")
-            cli.publish(T_LIVE_STATE, "OFF", qos=1, retain=True)
-            return
-        state.live_last = now
-        state.live_on = True
-        state.live_alive = True
-    if proc is None or proc.poll() is not None:
-        log("live: pjsua not running -> cancelled")
-        with state.lock:
-            state.live_on = state.live_alive = False
+            refused = "a call is in progress -> refused (the doorbell must stay reachable)"
+        else:
+            live_clear(state)
+            state.live_last = now
+            state.live_gen += 1
+            gen = state.live_gen
+            state.live_on = True
+            state.live_alive = True
+            if not pj_write(state, "m" + chr(10) + SIP_DIY + chr(10)):
+                live_clear(state)
+                refused = "pjsua not running -> cancelled"
+            else:
+                # Hard cap: if nothing closes the live (no DISCONNECTED seen), hang up.
+                state.live_timers = [
+                    threading.Timer(LIVE_MAX_S, live_stop, args=(cli, state, "plafond", gen)),
+                    threading.Timer(LIVE_BIND_S, live_unbound, args=(cli, state, gen)),
+                ]
+                for t in state.live_timers:
+                    t.daemon = True
+                    t.start()
+    if refused:
+        log("live: " + refused)
         cli.publish(T_LIVE_STATE, "OFF", qos=1, retain=True)
         return
-    nl = chr(10)
-    with state.stdin_lock:
-        proc.stdin.write("m" + nl + SIP_DIY + nl)
-        proc.stdin.flush()
     cli.publish(T_LIVE_STATE, "ON", qos=1, retain=True)
     log("live: outgoing 'view entrance' call started")
-    # Hard cap: if nothing closes the live (no DISCONNECTED seen), hang up.
-    cap = threading.Timer(LIVE_MAX_S, live_stop, args=(cli, state, "plafond"))
-    cap.daemon = True
-    with state.lock:
-        state.live_cap = cap
-    cap.start()
 
 
-def live_stop(cli, state, why="demande"):
-    """Hangs up the live IF and only IF the live is alive AND bound to its call id.
-    "h" targets current_call: without a bound call id (CALLING never seen, or
-    DISCONNECTED already passed) it could hang up a ring. An unbound live is cut by the
-    door station. Lock order: state.lock THEN stdin_lock, as in repondeur(); the test
-    and the send are atomic with respect to the DISCONNECTED read by the stdout loop."""
+def live_unbound(cli, state, gen):
+    """pjsua refused to place the call: without this the live would stay "active" and
+    would block both the next live and the answering machine."""
     with state.lock:
-        proc = state.proc
-        cap = state.live_cap
-        state.live_cap = None
-        state.live_on = False
-    if cap is not None:
-        cap.cancel()
-    if proc is None or proc.poll() is not None:
-        with state.lock:
-            state.live_alive = False
-        cli.publish(T_LIVE_STATE, "OFF", qos=1, retain=True)
-        return
-    with state.lock:
-        alive = state.live_alive
-        bound = state.live_call is not None
-        state.live_alive = False
-        if alive and bound:
-            with state.stdin_lock:
-                proc.stdin.write("h" + chr(10))
-                proc.stdin.flush()
-    if alive and bound:
-        log(f"live: hung up ({why})")
-    elif alive:
-        log(f"live: call not bound -> no 'h' ({why})")
+        if gen != state.live_gen or not state.live_alive or state.live_call is not None:
+            return
+        live_clear(state)
+    log("live: no outgoing call after %.0f s -> cancelled" % LIVE_BIND_S)
     cli.publish(T_LIVE_STATE, "OFF", qos=1, retain=True)
 
 
-def jpeg_worker(cli, q):
-    """DEDICATED thread: extracts 1 JPEG from the finalised AVI, then deletes it. NEVER
-    in the stdout loop (ffmpeg would block the pjsua pipe -> SIP worker freezes).
-    Each AVI is handled in isolation (try/except/finally): an error neither stops the
-    thread nor leaves the AVI in the tmpfs."""
-    while True:
-        path = q.get()
-        if path is None:
+def live_stop(cli, state, why="demande", gen=None):
+    """Hangs up the live IF and only IF the live is alive AND bound to its call id.
+    "h" targets current_call: without a bound call id it could hang up a ring. An OFF that
+    arrives before the CALLING line is remembered, the stdout loop hangs up on CALLING.
+    Lock order: state.lock THEN stdin_lock, everywhere; the test and the send are
+    atomic with respect to the DISCONNECTED read by the stdout loop.
+    gen: number of the live a timer was armed for (None = the current one)."""
+    with state.lock:
+        if gen is not None and gen != state.live_gen:
             return
-        try:
-            jpg = _extract_jpeg(path)
+        alive = state.live_alive
+        bound = state.live_call is not None
+        state.live_on = False
+        if alive and not bound:
+            state.live_stop_req = True
+        elif alive:
+            state.live_alive = False
+            for t in state.live_timers:
+                t.cancel()
+            state.live_timers = []
+            pj_write(state, "h" + chr(10))
+    if alive:
+        log(f"live: hung up ({why})" if bound else f"live: hang-up waits for the call id ({why})")
+    cli.publish(T_LIVE_STATE, "OFF", qos=1, retain=True)
+
+
+class Photos:
+    """One photo per AVI, whichever path gets there first: the early extraction during
+    the ring, or the finalised file once the call is over."""
+
+    def __init__(self, cli):
+        self.cli = cli
+        self.lock = threading.Lock()
+        self.sent = []
+
+    def was_sent(self, path):
+        with self.lock:
+            return path in self.sent
+
+    def publish(self, path, jpg, debut, how):
+        with self.lock:
+            if path in self.sent:
+                return False
+            self.sent = self.sent[-15:] + [path]
+        name = os.path.basename(path)
+        # T_PHOTO retained = the HA camera keeps the last image. The
+        # NON-retained event triggers the automation (no replay when HA reboots).
+        self.cli.publish(T_PHOTO, jpg, qos=1, retain=True)
+        self.cli.publish(T_PHOTO_EVT, json.dumps({"fichier": name, "debut": debut}),
+                         qos=1, retain=False)
+        log(f"photo published ({how}, {len(jpg)} B b64) from {name}")
+        return True
+
+
+def early_photo(photos, ring, path):
+    """One thread per ring: photo taken from the AVI while pjsua is still writing it.
+    Best effort: on any failure the finalised AVI gives the photo at the end of the call."""
+    limit = ring.t + EARLY_MAX_S
+    try:
+        while time.monotonic() < limit and not ring.done.wait(EARLY_POLL_S):
+            if os.path.getsize(path) < EARLY_MIN_B:
+                continue
+            with open(path, "rb") as fh:
+                head = fh.read(EARLY_MAX_B)
+            jpg = _run_ffmpeg_jpeg(["-f", "avi", "-i", "pipe:0", *JPEG_SELECT], head)
             if jpg:
-                # T_PHOTO retained = the HA camera keeps the last image. The
-                # NON-retained event triggers the automation (no replay when HA reboots).
-                cli.publish(T_PHOTO, jpg, qos=1, retain=True)
-                cli.publish(T_PHOTO_EVT, os.path.basename(path), qos=1, retain=False)
-                log(f"photo published ({len(jpg)} B b64) from {os.path.basename(path)}")
-            else:
-                log(f"photo: no frame extracted from {os.path.basename(path)}")
+                photos.publish(path, jpg, ring.debut,
+                               "during the call, +%.1f s" % (time.monotonic() - ring.t))
+                return
+    except Exception as e:  # noqa: BLE001
+        log(f"photo: early extraction failed ({e}) -> at the end of the call")
+
+
+def jpeg_worker(photos, q):
+    """DEDICATED thread: extracts 1 JPEG from the finalised AVI (unless the early photo
+    already went out), then deletes it. NEVER in the stdout loop (ffmpeg would block the
+    pjsua pipe -> SIP worker freezes). Each AVI is handled in isolation: an error neither
+    stops the thread nor leaves the AVI in the tmpfs."""
+    while True:
+        path, debut = q.get()
+        try:
+            if not photos.was_sent(path):
+                jpg = _extract_jpeg(path)
+                if jpg:
+                    photos.publish(path, jpg, debut, "end of call")
+                else:
+                    log(f"photo: no frame extracted from {os.path.basename(path)}")
         except Exception as e:  # noqa: BLE001 - a broken AVI does not kill the thread
             log(f"photo: extraction error {os.path.basename(path)}: {e}")
         finally:
-            try:
-                if DEBUG_KEEP:
-                    import shutil
-                    os.makedirs(DEBUG_DIR, exist_ok=True)
-                    shutil.move(path, os.path.join(DEBUG_DIR, os.path.basename(path)))
-                    # rotation: keep only the DEBUG_KEEP_N most recent
-                    avis = sorted(
-                        (os.path.join(DEBUG_DIR, f) for f in os.listdir(DEBUG_DIR)
-                         if f.endswith(".avi")),
-                        key=os.path.getmtime)
-                    for old in avis[:-DEBUG_KEEP_N]:
-                        try:
-                            os.unlink(old)
-                        except OSError:
-                            pass
-                    log("DEBUG_KEEP: AVI -> %s (keep %d)" % (DEBUG_DIR, DEBUG_KEEP_N))
-                else:
-                    os.unlink(path)
-            except OSError as e:
-                log(f"photo: AVI not moved/removed ({e}) -> unlink")
-                try:
-                    os.unlink(path)
-                except OSError:
-                    pass
+            _dispose_avi(path)
+
+
+def _dispose_avi(path):
+    if DEBUG_KEEP:
+        try:
+            os.makedirs(DEBUG_DIR, exist_ok=True)
+            shutil.move(path, os.path.join(DEBUG_DIR, os.path.basename(path)))
+            avis = sorted(
+                (os.path.join(DEBUG_DIR, f) for f in os.listdir(DEBUG_DIR)
+                 if f.endswith(".avi")),
+                key=os.path.getmtime)
+            for old in avis[:-DEBUG_KEEP_N]:
+                os.unlink(old)
+            log("DEBUG_KEEP: AVI -> %s (keep %d)" % (DEBUG_DIR, DEBUG_KEEP_N))
+            return
+        except OSError as e:
+            log(f"photo: AVI not moved ({e}) -> unlink")
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
+JPEG_SELECT = ["-vf", "select='eq(n," + JPEG_FRAME + ")'"]
+
+
+def _run_ffmpeg_jpeg(args, data=None):
+    """1 frame -> base64 JPEG, or None. Raises TimeoutExpired."""
+    import base64
+    src = {"input": data} if data is not None else {"stdin": subprocess.DEVNULL}
+    r = subprocess.run(
+        [FFMPEG, "-nostdin", "-v", "error", *args,
+         "-frames:v", "1", "-q:v", "2", "-f", "image2pipe", "-vcodec", "mjpeg", "-"],
+        capture_output=True, timeout=15, **src)
+    return base64.b64encode(r.stdout) if r.stdout else None
 
 
 def _extract_jpeg(path):
-    """1 frame -> base64 JPEG. JPEG_SEEK window, falls back to the last frame if too
-    short (call cancelled early). Returns base64 bytes or None. ffmpeg is bounded by a timeout."""
-    import base64
-    # MEASUREMENT: declared vs real frame rate. This is what settles "is 2.5 the end of the file?".
-    try:
-        pr = subprocess.run(
-            [FFPROBE, "-v", "error", "-select_streams", "v:0",
-             "-show_entries", "stream=nb_frames,avg_frame_rate,r_frame_rate,duration",
-             "-of", "default=nw=1", path],
-            capture_output=True, timeout=10, text=True)
-        log("ffprobe %s: %s" % (os.path.basename(path),
-                                " ".join(pr.stdout.split())))
-    except Exception as e:  # noqa: BLE001
-        log("ffprobe KO: %s" % e)
-    # "index" branch = fixed frame N (robust to the declared fps); "sseof" fallback = last
-    # frame if the call was cut before reaching frame N (very short AVI).
-    for tag, args in (("index", ["-i", path, "-vf", "select='eq(n," + JPEG_FRAME + ")'"]),
-                      ("sseof", ["-sseof", "-0.5", "-i", path])):
+    """Frame JPEG_FRAME of the finalised AVI, or its last frame if the call was cut
+    before reaching it."""
+    for args in (["-i", path, *JPEG_SELECT], ["-sseof", "-0.5", "-i", path]):
         try:
-            r = subprocess.run(
-                [FFMPEG, "-nostdin", "-v", "error", *args,
-                 "-frames:v", "1", "-q:v", "2", "-f", "image2pipe", "-vcodec", "mjpeg", "-"],
-                capture_output=True, timeout=15,
-            )
-            if r.returncode == 0 and r.stdout:
-                log("photo: branch=%s (%d B jpeg)" % (tag, len(r.stdout)))
-                return base64.b64encode(r.stdout)
+            jpg = _run_ffmpeg_jpeg(args)
         except subprocess.TimeoutExpired:
             log("photo: ffmpeg timeout (15 s)")
             return None
+        if jpg:
+            return jpg
     return None
 
 
@@ -851,7 +937,7 @@ def main():
     atexit.register(wipe)  # a crash at startup still wipes the tmpfs
     _resolve_pjsua()       # picks the patched binary (capture) or the fallback (plain SIP)
     state = State()
-    rep = {"diag": 0, "on": False, "seen": False, "ring": 0, "cancel": False, "busy": False,
+    rep = {"diag": 0, "on": False, "seen": False, "ring": None, "busy": False,
            "cl": [], "rest": None, "play": None, "rec": None}
     _resolve_repondeur()
     mqtt_user, mqtt_pw = prepare_runtime()
@@ -886,8 +972,8 @@ def main():
         publish_live_switch(client)
         client.subscribe(T_LIVE_SET, qos=1)
         with state.lock:
-            alive = state.live_alive
-        client.publish(T_LIVE_STATE, "ON" if alive else "OFF", qos=1, retain=True)
+            on = state.live_on
+        client.publish(T_LIVE_STATE, "ON" if on else "OFF", qos=1, retain=True)
 
     try:
         cli = mqtt.Client(
@@ -942,8 +1028,9 @@ def main():
     # bounded queue: with 4 AVIs pending, drop the newest (logged) rather than
     # block the stdout loop. Worker started only when capture is active.
     photo_q = queue.Queue(maxsize=4)
+    photos = Photos(cli)
     if CAPTURE_ON:
-        threading.Thread(target=jpeg_worker, args=(cli, photo_q), daemon=True).start()
+        threading.Thread(target=jpeg_worker, args=(photos, photo_q), daemon=True).start()
 
     # BTCK_DEVADDR MUST be set before Popen: pjsua inherits os.environ (no env=).
     setup_devaddr_env()
@@ -1005,10 +1092,10 @@ def main():
     threading.Thread(target=watchdog, daemon=True).start()
 
     log(f"pjsua started (pid {proc.pid}), listening for INVITE")
-    last_ring = 0.0
-    ring_t = None        # monotonic of the current ring (None = no call)
-    ring_wall = 0.0
-    cancel = None        # [duration, reason, lines_read] while the CANCEL is being dumped
+    ring = None          # last Ring (its CANCEL is still to come unless cancelled/answered)
+    rings = {}           # call id -> Ring, until its DISCONNECTED
+    new_cid = None       # incoming call id seen just before its "Incoming call" line
+    cancel = None        # [Ring, duration, reason, lines_read] while the CANCEL is being dumped
     last_start = None   # last BTCK-AVI-START seen (lock 3, anti-injection)
     pending_avi = None  # (path, timer): finalised AVI waiting for the DISCONNECTED
     rep_q = queue.Queue(maxsize=4)
@@ -1016,17 +1103,15 @@ def main():
 
     # Finalised AVI (DONE) waiting to be resolved by call id. Shared with the fallback
     # Timer: protected by its own lock, a path is resolved only once.
-    avi_wait = {"lock": threading.Lock(), "done": set()}
+    avi_wait = {"lock": threading.Lock(), "done": []}
 
-    def resolve_avi(path, live):
+    def resolve_avi(path, live, debut=""):
         """Routes a finalised AVI: live (entrance) -> unlink; ring -> photo_q.
         Idempotent: the fallback Timer and the DISCONNECTED may both call it."""
         with avi_wait["lock"]:
             if path in avi_wait["done"]:
                 return
-            avi_wait["done"].add(path)
-            if len(avi_wait["done"]) > 16:   # memory bound: set of handled paths
-                avi_wait["done"] = set(list(avi_wait["done"])[-8:])
+            avi_wait["done"] = avi_wait["done"][-15:] + [path]
         if live:
             log(f"live: entrance AVI skipped (no photo) {os.path.basename(path)}")
             try:
@@ -1035,7 +1120,7 @@ def main():
                 pass
             return
         try:
-            photo_q.put_nowait(path)
+            photo_q.put_nowait((path, debut))
         except queue.Full:
             log("photo: queue full -> AVI dropped")
             try:
@@ -1048,9 +1133,8 @@ def main():
         resolve_avi(path, live=False)
 
     def rep_send(cmd):
-        with state.stdin_lock:
-            proc.stdin.write(cmd + "\n")
-            proc.stdin.flush()
+        if not pj_write(state, cmd + "\n"):
+            raise OSError("pjsua gone")
 
     def rep_conf_list():
         with state.lock:
@@ -1088,87 +1172,114 @@ def main():
             rep["rest"] = [p for p, _ in ports]
         return True
 
-    def repondeur(my, ring_wall, t0):
-        time.sleep(REP_ANSWER_S)
+    def hang_up(ring):
+        # Same lock as the DISCONNECTED: "h" on a finished call would hit another one.
+        with state.lock:
+            if not ring.done.is_set():
+                pj_write(state, "h\n")
+
+    def repondeur(ring):
+        if ring.done.wait(REP_ANSWER_S):
+            return
         # same lock as the stdout loop's CANCEL: never a 200 on an
         # already cancelled call, one answering-machine call at a time
         with state.lock:
-            # not live_alive is MANDATORY: during a live, the answering machine's "a"/"200"
-            # would target current_call = the live, and its "h" would hang up the live.
-            go = (rep["on"] and not rep["cancel"] and rep["ring"] == my
-                  and not rep["busy"] and rep["play"] is not None
-                  and not state.live_alive)
+            now = time.monotonic()
+            # "a" targets current_call: it is this ring only if no other call is up
+            # (live, or a ring that has not ended yet).
+            others = [c for c, t in state.calls.items()
+                      if c != ring.cid and now - t <= CALL_STALE_S]
+            go = (rep["on"] and not ring.cancelled and not ring.done.is_set()
+                  and rep["ring"] is ring and not rep["busy"] and rep["play"] is not None
+                  and not state.live_alive and not others)
+            if go:
+                go = pj_write(state, "a\n200\n")
             if go:
                 rep["busy"] = True
                 rep["diag"] = 0
-                rep_send("a")
-                time.sleep(0.3)
-                rep_send("200")
+                ring.answered = True
         if not go:
             return
+        start = None         # offset of the message in REP_REC once recording has begun
+        published = []
+
+        def outcome():
+            if not published:
+                published.append(True)
+                publish_call_rep(cli, ring.debut, time.monotonic() - ring.t)
+
         try:
             log("answering machine: answered (200)")
-            time.sleep(2.0)
-            ports = rep_conf_list()
+            ended = ring.done.wait(2.0)
+            ports = [] if ended else rep_conf_list()
             with state.lock:
                 known = list(rep["rest"])
                 play, rec = rep["play"], rep["rec"]
-            new = [p for p, _ in ports if p not in known]
-            if len(new) != 1:
+            # The call port is the one carrying the SIP URI. pjsua also opens the
+            # AVI writer port ("aviw") for the call and reuses freed slot numbers,
+            # so "the slot not seen at idle" was sometimes the AVI writer (greeting
+            # sent into the video file, 0-byte message) or a reused call slot.
+            new = [p for p, line in ports if " sip" in line]
+            if ring.done.is_set():
+                log("answering machine: caller gone before the greeting")
+            elif len(new) != 1:
                 log(f"answering machine: call slot not found ({len(new)}) -> hang up")
-                rep_send("h")
-                return
-            call = new[0]
-            rep_send(f"cc {play} {call}")
-            if REP_DIAG:
-                log(f"diag: cc {play} {call} (known {known})")
-                time.sleep(1.0)
-                rep_send("cl")
-                time.sleep(4.0)
-                rep_send("dq")
-                time.sleep(max(0.0, REP_PLAY_S - 5.0))
             else:
-                time.sleep(REP_PLAY_S)
-            rep_send(f"cd {play} {call}")
-            start = os.path.getsize(REP_REC) + REP_SKIP_B
-            rep_send(f"cc {call} {rec}")
-            log("answering machine: greeting played -> recording")
-            if REP_DIAG:
-                time.sleep(1.0)
-                rep_send("cl")
-                time.sleep(9.0)
-                rep_send("dq")
-                time.sleep(max(0.0, REP_MSG_S - 10.0))
-            else:
-                time.sleep(REP_MSG_S)
-            rep_send(f"cd {call} {rec}")
-            publish_call_rep(cli, ring_wall, time.monotonic() - t0)
-            rep_send("h")
-            time.sleep(0.5)
-            end = os.path.getsize(REP_REC)
-            try:
-                rep_q.put_nowait((start, end, ring_wall))
-            except queue.Full:
-                log("answering machine: queue full -> message lost")
+                call = new[0]
+                if REP_DIAG:
+                    log(f"diag: cc {play} {call} (known {known})")
+                rep_send(f"cc {play} {call}")
+                t_play = time.monotonic()
+                if ring.done.wait(REP_PLAY_S):
+                    log("answering machine: caller gone during the greeting")
+                    outcome()
+                    # The player froze mid-greeting with the call: play the rest into the
+                    # null sound device (slot 0), so the next call starts at the beginning.
+                    left = REP_PLAY_S - (time.monotonic() - t_play)
+                    if left > 0:
+                        rep_send(f"cc {play} 0")
+                        time.sleep(left)
+                        rep_send(f"cd {play} 0")
+                else:
+                    rep_send(f"cd {play} {call}")
+                    start = os.path.getsize(REP_REC) + REP_SKIP_B
+                    rep_send(f"cc {call} {rec}")
+                    log("answering machine: greeting played -> recording")
+                    if ring.done.wait(REP_MSG_S):
+                        log("answering machine: caller gone, message kept as is")
+                    else:
+                        rep_send(f"cd {call} {rec}")
         except Exception as e:  # noqa: BLE001
             log(f"answering machine: call error: {e}")
-            try:
-                rep_send("h")
-            except Exception:
-                pass
         finally:
-            time.sleep(3.0)
-            if not rep_rest():
-                log("answering machine: idle port scan failed (previous scan kept)")
-            with state.lock:
-                rep["busy"] = False
+            outcome()
+            hang_up(ring)
             try:
+                if start is not None:
+                    time.sleep(0.5)
+                    rep_q.put_nowait((start, os.path.getsize(REP_REC), ring.debut))
+            except queue.Full:
+                log("answering machine: queue full -> message lost")
+            except OSError as e:
+                log(f"answering machine: message lost ({e})")
+            time.sleep(3.0)
+            try:
+                if not rep_rest():
+                    log("answering machine: idle port scan failed (previous scan kept)")
                 big = os.path.getsize(REP_REC) > REP_MAX_REC
             except OSError:
                 big = False
+            with state.lock:
+                rep["busy"] = False
             if big:
-                log("answering machine: recording file full -> back to idle")
+                log("answering machine: recording file full -> restart once idle")
                 time.sleep(30)   # let the worker publish the last message
+                while True:
+                    with state.lock:
+                        idle = not state.calls and not state.live_alive and not rep["busy"]
+                    if idle:
+                        break
+                    time.sleep(5)
                 cleanup()
 
     if REP_OPTS:
@@ -1193,70 +1304,101 @@ def main():
             mc = CALL_DISC_RE.search(line)
             if mc:
                 cid = int(mc.group(1))
+                r = rings.pop(cid, None)
                 with state.lock:
                     state.calls.pop(cid, None)
                     was_live = (state.live_call == cid)
                     if was_live:
-                        state.live_call = None
-                        state.live_alive = False
-                        state.live_on = False
+                        live_clear(state)
+                    elif r is None and ring is not None and ring.cid is None:
+                        r = ring
+                    if r is not None:
+                        r.done.set()
+                if new_cid == cid:
+                    new_cid = None
                 if was_live:
                     cli.publish(T_LIVE_STATE, "OFF", qos=1, retain=True)
                     log("live: call ended (DISCONNECTED)")
+                # A ring may end without CANCEL (BYE, lost transport): the outcome is
+                # still due, HA waits for it to complete the photo caption.
+                if r is not None and not r.cancelled and not r.answered:
+                    r.cancelled = True
+                    publish_call(cli, r.debut, time.monotonic() - r.t, None)
                 # Resolve the pending AVI if it belongs to the call that just ended.
                 if pending_avi is not None:
                     pending_avi[1].cancel()   # the 2 s safety net is no longer needed
-                    resolve_avi(pending_avi[0], live=was_live)
+                    resolve_avi(pending_avi[0], live=was_live, debut=r.debut if r else "")
                     pending_avi = None
             else:
                 ms = CALL_STATE_RE.search(line)
                 if ms:
                     cid, st = int(ms.group(1)), ms.group(2)
+                    hung = False
                     with state.lock:
                         state.calls[cid] = time.monotonic()
                         # CALLING = start of an OUTGOING call (only the live makes one
                         # here). If a live is waiting for a call id, bind it.
-                        if st == "CALLING" and state.live_alive and state.live_call is None:
-                            state.live_call = cid
+                        if st == "CALLING":
+                            if state.live_alive and state.live_call is None:
+                                state.live_call = cid
+                                if state.live_stop_req:
+                                    state.live_stop_req = False
+                                    state.live_alive = False
+                                    hung = pj_write(state, "h" + chr(10))
+                        elif cid != state.live_call and cid not in rings:
+                            if ring is not None and ring.cid is None and not ring.done.is_set():
+                                ring.cid = cid
+                                rings[cid] = ring
+                            else:
+                                new_cid = cid
+                    if hung:
+                        log("live: hung up (OFF received before the call id)")
+            # Also before the CANCEL block: a new ring must not be lost in a dump.
+            if RING_RE.search(line):
+                now = time.monotonic()
+                cid, new_cid = new_cid, None
+                if (ring is not None and not ring.done.is_set()
+                        and now - ring.t < DEBOUNCE_S):
+                    log("RING ignored (double press)")
+                    continue
+                ring = Ring(cid)
+                if cid is not None:
+                    rings[cid] = ring
+                cli.publish(T_STATE, "ring", qos=1)
+                log("RING detected -> published 'ring'")
+                with state.lock:
+                    rep['ring'] = ring
+                    ready = rep['play'] is not None
+                    live = state.live_alive or state.live_call is not None
+                if ready:
+                    threading.Thread(target=repondeur, args=(ring,), daemon=True).start()
+                if CAPTURE_ON and not live:
+                    if last_start is None:
+                        log("photo: no AVI recorder armed for this ring")
+                    else:
+                        threading.Thread(target=early_photo, args=(photos, ring, last_start),
+                                         daemon=True).start()
+                continue
             if cancel is not None:
                 m = REASON_RE.match(line.strip())
                 if m:
-                    cancel[1] = m.group(1).strip()
-                cancel[2] += 1
-                if END_MSG in line or cancel[2] > 40:
-                    publish_call(cli, ring_wall, cancel[0], cancel[1])
+                    cancel[2] = m.group(1).strip()
+                cancel[3] += 1
+                if END_MSG in line or cancel[3] > 40:
+                    publish_call(cli, cancel[0].debut, cancel[1], cancel[2])
                     cancel = None
                 continue
-            if ring_t is not None and CANCEL_RE.search(line):
-                cancel = [time.monotonic() - ring_t, None, 0]
+            if ring is not None and CANCEL_RE.search(line):
                 with state.lock:
-                    rep['cancel'] = True
-                    if rep['busy']:
-                        cancel = None   # call already taken: keep repondu_poste
-                ring_t = None
+                    # answered = the 200 crossed the CANCEL: the outcome stays repondu_poste
+                    due = not (ring.answered or ring.cancelled or ring.done.is_set())
+                    if due:
+                        ring.cancelled = True
+                if due:
+                    cancel = [ring, time.monotonic() - ring.t, None, 0]
                 log("pjsua: " + line.rstrip()[:200])
                 continue
-            if RING_RE.search(line):
-                with state.lock:
-                    busy = rep['busy']
-                if busy:
-                    continue   # re-INVITE inside the answered call, not a ring
-                now = time.monotonic()
-                if now - last_ring > DEBOUNCE_S:
-                    last_ring = now
-                    ring_t = now
-                    ring_wall = time.time()
-                    cli.publish(T_STATE, "ring", qos=1)
-                    log("RING detected -> published 'ring'")
-                    with state.lock:
-                        rep['ring'] += 1
-                        rep['cancel'] = False
-                        my = rep['ring']
-                        ready = rep['play'] is not None
-                    if ready:
-                        threading.Thread(target=repondeur, args=(my, ring_wall, now),
-                                         daemon=True).start()
-            elif REG_OK_RE.search(line):
+            if REG_OK_RE.search(line):
                 now = time.monotonic()
                 # pjsua prints "will re-register in N seconds" => exact interval.
                 # Only N is logged (the raw line carries the AOR, hence the CN).
@@ -1298,6 +1440,7 @@ def main():
                     # Safety net (no-loss fix): if the DISCONNECTED
                     # is not seen within 2 s, the PHOTO WINS (photo_q), never the unlink.
                     if path == last_start:
+                        last_start = None   # a START follows, unless the recorder failed
                         if pending_avi is not None:
                             # successive DONEs with no DISCONNECTED in between: resolve
                             # the previous one as a photo (safe default) before queueing the new one.

@@ -1,23 +1,22 @@
 diff --git a/pjsip-apps/src/pjsua/pjsua_app.c b/pjsip-apps/src/pjsua/pjsua_app.c
-index 9f1ef68..dc90a6a 100644
 --- a/pjsip-apps/src/pjsua/pjsua_app.c
 +++ b/pjsip-apps/src/pjsua/pjsua_app.c
 @@ -20,6 +20,63 @@
  
  #define THIS_FILE       "pjsua_app.c"
  
-+/* BTCK: one AVI file per call (one recorder per ring). Everything is static so that
-+ * struct app_config is untouched (frozen header -> only 2 .c files recompile). */
-+static pjsua_call_id btck_avi_owner = PJSUA_INVALID_ID; /* call that owns the stream */
-+static unsigned      btck_avi_seq   = 0;                /* same-second anti-collision */
++/* BTCK: one AVI file per call. Everything is static so that struct app_config,
++ * and the header that declares it, stay untouched. */
++static pjsua_call_id btck_avi_owner = PJSUA_INVALID_ID; /* call that owns the recorder */
++static unsigned      btck_avi_seq   = 0;                /* two files in the same second */
 +static char          btck_avi_name[PJ_MAXPATH];         /* current file name */
 +static pj_bool_t     btck_uas[PJSUA_MAX_CALLS];          /* BTCK-DEVADDR: incoming call -> no DEVADDR injection */
 +
 +#if PJMEDIA_HAS_VIDEO
 +static void avi_writer_cb(pjsua_avi_rec_id id, void *user_data); /* defined below */
-+/* (Re)creates the AVI recorder under a fresh timestamped name. Returns PJ_SUCCESS, or
-+ * leaves avi_rec_id INVALID on failure (non-fatal). Called at startup and every time
-+ * the owning call hangs up. */
++/* (Re)creates the AVI recorder under a new timestamped name. Returns PJ_SUCCESS, or
++ * leaves avi_rec_id INVALID on failure (not fatal). Called at startup, each time the
++ * owning call hangs up, and on an incoming call if the last attempt failed. */
 +static pj_status_t btck_avi_rotate(void)
 +{
 +    pj_time_val tv;
@@ -27,7 +26,7 @@ index 9f1ef68..dc90a6a 100644
 +    const char *base = app_config.avi_rec.ptr;
 +    blen = (int)app_config.avi_rec.slen;
 +
-+    /* strip the .avi suffix from the base name, if present */
++    /* drop the .avi suffix of the base name, if any */
 +    if (blen >= 4 && pj_ansi_strnicmp(base + blen - 4, ".avi", 4) == 0)
 +        blen -= 4;
 +
@@ -66,7 +65,7 @@ index 9f1ef68..dc90a6a 100644
  //#define STEREO_DEMO
  //#define TRANSPORT_ADAPTER_SAMPLE
  //#define HAVE_MULTIPART_TEST
-@@ -201,6 +258,8 @@ static void on_call_state(pjsua_call_id call_id, pjsip_event *e)
+@@ -201,6 +258,8 @@
  
          /* Stop all ringback for this call */
          ring_stop(call_id);
@@ -75,13 +74,13 @@ index 9f1ef68..dc90a6a 100644
  
          /* Cancel duration timer, if any */
          if (app_config.call_data[call_id].timer.id != PJSUA_INVALID_ID) {
-@@ -262,6 +321,24 @@ static void on_call_state(pjsua_call_id call_id, pjsip_event *e)
+@@ -262,6 +321,24 @@
              app_config.dyn_rec_filename[0] = '\0';
          }
  
 +#if PJMEDIA_HAS_VIDEO
-+        /* BTCK: the owning call hung up -> finalise the ring's AVI
-+         * and create a fresh recorder for the next ring. */
++        /* BTCK: the owning call hung up -> finalise its AVI and create a
++         * fresh recorder for the next call. */
 +        if (app_config.avi_auto_rec && call_id == btck_avi_owner &&
 +            app_config.avi_rec_id != PJSUA_INVALID_ID)
 +        {
@@ -100,16 +99,45 @@ index 9f1ef68..dc90a6a 100644
          PJ_LOG(3,(THIS_FILE, "Call %d is DISCONNECTED [reason=%d (%.*s)]", 
                    call_id,
                    call_info.last_status,
-@@ -370,6 +447,8 @@ static void on_incoming_call(pjsua_acc_id acc_id, pjsua_call_id call_id,
+@@ -370,6 +447,17 @@
      PJ_UNUSED_ARG(acc_id);
      PJ_UNUSED_ARG(rdata);
  
 +    if (call_id >= 0 && call_id < (pjsua_call_id)PJSUA_MAX_CALLS)
 +        btck_uas[call_id] = PJ_TRUE;
++#if PJMEDIA_HAS_VIDEO
++    /* BTCK: the previous rotation may have failed (tmpfs full): without a retry
++     * here, no call would be recorded any more until a restart. */
++    if (app_config.avi_auto_rec && app_config.avi_rec_id == PJSUA_INVALID_ID &&
++        btck_avi_owner == PJSUA_INVALID_ID)
++    {
++        btck_avi_rotate();
++    }
++#endif
      status = pjsua_call_get_info(call_id, &call_info);
      if (status != PJ_SUCCESS) {
          pjsua_perror(THIS_FILE, "Unable to get incoming call info", status);
-@@ -657,13 +736,18 @@ static void on_call_video_state(pjsua_call_info *ci, unsigned mi,
+@@ -526,7 +614,8 @@
+ 
+         /* Record audio into AVI, if desired */
+         if (app_config.avi_auto_rec && app_config.avi_rec_audio &&
+-            app_config.avi_aud_slot != PJSUA_INVALID_ID)
++            app_config.avi_aud_slot != PJSUA_INVALID_ID &&
++            (btck_avi_owner == PJSUA_INVALID_ID || btck_avi_owner == ci->id))
+         {
+             pjsua_conf_connect(call_conf_slot, app_config.avi_aud_slot);
+         }
+@@ -637,7 +726,8 @@
+ 
+             /* Record audio into AVI, if desired */
+             if (app_config.avi_auto_rec && app_config.avi_rec_audio &&
+-                app_config.avi_aud_slot != PJSUA_INVALID_ID)
++                app_config.avi_aud_slot != PJSUA_INVALID_ID &&
++                (btck_avi_owner == PJSUA_INVALID_ID || btck_avi_owner == ci->id))
+             {
+                 pjsua_conf_connect(call_conf_slot, app_config.avi_aud_slot);
+                 pjsua_conf_connect(0, app_config.avi_aud_slot);
+@@ -657,13 +747,18 @@
  
  #if PJMEDIA_HAS_VIDEO
      if (app_config.avi_auto_rec &&
@@ -123,7 +151,7 @@ index 9f1ef68..dc90a6a 100644
 -        if (pid != PJSUA_INVALID_ID)
 -            pjsua_vid_conf_connect(pid, app_config.avi_vid_slot, NULL);
 +        if (pid != PJSUA_INVALID_ID) {
-+            /* BTCK: bind only one call to the recorder (owner guard). */
++            /* BTCK: only one call at a time is connected to the recorder. */
 +            if (pjsua_vid_conf_connect(pid, app_config.avi_vid_slot, NULL)
 +                    == PJ_SUCCESS)
 +                btck_avi_owner = ci->id;
@@ -131,13 +159,13 @@ index 9f1ef68..dc90a6a 100644
      }
  #endif
  
-@@ -1296,6 +1380,42 @@ void on_playfile_done(pjmedia_port *port, void *usr_data)
+@@ -1296,6 +1391,42 @@
                                 &delay);
  }
  
 +/* BTCK-DEVADDR: on the OUTGOING offer only, adds the DEVADDR session
-+ * attribute (routes sip:diy@ to the door station camera) and offers the
-+ * video as sendrecv. Inert when BTCK_DEVADDR is unset -> safe binary. */
++ * attribute (routes the call to the door station camera) and offers the
++ * video as sendrecv. Does nothing when BTCK_DEVADDR is unset. */
 +static void btck_on_call_sdp_created(pjsua_call_id call_id,
 +                                     pjmedia_sdp_session *sdp,
 +                                     pj_pool_t *pool,
@@ -174,7 +202,7 @@ index 9f1ef68..dc90a6a 100644
  /* Callback to replace the generated SDP with a custom one (--custom-sdp).
   * Only compiled when PJSUA_MEDIA_HAS_PJMEDIA=0 (alt media backend). */
  #if !PJSUA_MEDIA_HAS_PJMEDIA
-@@ -1709,6 +1829,7 @@ static pj_status_t app_init(void)
+@@ -1709,6 +1840,7 @@
  #if !PJSUA_MEDIA_HAS_PJMEDIA
      app_config.cfg.cb.on_call_sdp_created = &on_call_sdp_created_cb;
  #endif
@@ -182,7 +210,7 @@ index 9f1ef68..dc90a6a 100644
  #ifdef TRANSPORT_ADAPTER_SAMPLE
      app_config.cfg.cb.on_create_media_transport = &on_create_media_transport;
  #endif
-@@ -1894,24 +2015,9 @@ static pj_status_t app_init(void)
+@@ -1894,24 +2026,9 @@
  
      if (app_config.avi_rec.slen) {
  #if PJMEDIA_HAS_VIDEO
@@ -204,17 +232,16 @@ index 9f1ef68..dc90a6a 100644
 -
 -        pjsua_avi_recorder_set_cb(app_config.avi_rec_id, NULL, 
 -                                  &avi_writer_cb);
-+        /* BTCK: first recorder through rotate() (timestamped name + START marker).
-+         * Non-fatal on failure: the endpoint must start even without video capture. */
++        /* BTCK: first recorder, through rotate() (timestamped name + START marker).
++         * Not fatal: the client must start even without video capture. */
 +        btck_avi_rotate();
  #endif
      }
  
 diff --git a/pjsip-apps/src/pjsua/pjsua_app_legacy.c b/pjsip-apps/src/pjsua/pjsua_app_legacy.c
-index 7472fb2..004f2a8 100644
 --- a/pjsip-apps/src/pjsua/pjsua_app_legacy.c
 +++ b/pjsip-apps/src/pjsua/pjsua_app_legacy.c
-@@ -701,7 +701,7 @@ on_error:
+@@ -701,7 +701,7 @@
  /** UI Command **/
  static void ui_make_new_call()
  {
@@ -223,7 +250,7 @@ index 7472fb2..004f2a8 100644
      pjsua_msg_data msg_data_;
      input_result result;
      pj_str_t tmp;
-@@ -754,7 +754,7 @@ static void ui_make_multi_call()
+@@ -754,7 +754,7 @@
  {
      char menuin[32];
      int count;
@@ -232,7 +259,7 @@ index 7472fb2..004f2a8 100644
      input_result result;
      pj_str_t tmp;
      int i;
-@@ -811,8 +811,8 @@ static void ui_send_instant_message()
+@@ -811,8 +811,8 @@
      /* i is for call index to send message, if any */
      int i = -1;
      input_result result;
@@ -243,7 +270,7 @@ index 7472fb2..004f2a8 100644
      pj_str_t tmp;
  
      /* Input destination. */
-@@ -879,7 +879,7 @@ static void ui_send_instant_message()
+@@ -879,7 +879,7 @@
  static void ui_answer_call()
  {
      pjsua_call_info call_info;
@@ -252,7 +279,7 @@ index 7472fb2..004f2a8 100644
      pjsua_msg_data msg_data_;
  
      if (current_call != -1) {
-@@ -983,7 +983,7 @@ static void ui_cycle_dialog(char menuin[])
+@@ -983,7 +983,7 @@
  static void ui_cycle_account()
  {
      int i;
@@ -261,7 +288,7 @@ index 7472fb2..004f2a8 100644
  
      if (!simple_input("Enter account ID to select", buf, sizeof(buf)))
          return;
-@@ -999,7 +999,7 @@ static void ui_cycle_account()
+@@ -999,7 +999,7 @@
  
  static void ui_add_buddy()
  {
@@ -270,7 +297,7 @@ index 7472fb2..004f2a8 100644
      pjsua_buddy_config buddy_cfg;
      pjsua_buddy_id buddy_id;
      pj_status_t status;
-@@ -1069,7 +1069,7 @@ static void ui_add_account(pjsua_transport_config *rtp_cfg)
+@@ -1069,7 +1069,7 @@
  
  static void ui_delete_buddy()
  {
@@ -279,7 +306,7 @@ index 7472fb2..004f2a8 100644
      int i;
  
      if (!simple_input("Enter buddy ID to delete", buf, sizeof(buf)))
-@@ -1087,7 +1087,7 @@ static void ui_delete_buddy()
+@@ -1087,7 +1087,7 @@
  
  static void ui_delete_account()
  {
@@ -288,7 +315,7 @@ index 7472fb2..004f2a8 100644
      int i;
  
      if (!simple_input("Enter account ID to delete", buf, sizeof(buf)))
-@@ -1209,7 +1209,7 @@ static void ui_call_transfer(pj_bool_t no_refersub)
+@@ -1209,7 +1209,7 @@
          PJ_LOG(3,(THIS_FILE, "No current call"));
      } else {
          int call = current_call;
@@ -297,7 +324,7 @@ index 7472fb2..004f2a8 100644
          pjsip_generic_string_hdr refer_sub;
          pj_str_t STR_REFER_SUB = { "Refer-Sub", 9 };
          pj_str_t STR_FALSE = { "false", 5 };
-@@ -1267,7 +1267,7 @@ static void ui_call_transfer_replaces(pj_bool_t no_refersub)
+@@ -1267,7 +1267,7 @@
          pjsua_call_id ids[PJSUA_MAX_CALLS];
          pjsua_call_info ci;
          pjsua_msg_data msg_data_;
@@ -306,7 +333,7 @@ index 7472fb2..004f2a8 100644
          unsigned i, count;
  
          count = PJ_ARRAY_SIZE(ids);
-@@ -1349,7 +1349,7 @@ static void ui_send_dtmf_2833()
+@@ -1349,7 +1349,7 @@
          pj_str_t digits;
          int call = current_call;
          pj_status_t status;
@@ -315,7 +342,7 @@ index 7472fb2..004f2a8 100644
  
  #if defined(PJMEDIA_HAS_DTMF_FLASH) && PJMEDIA_HAS_DTMF_FLASH!= 0               
          if (!simple_input("DTMF strings to send (0-9*R#A-B)", buf,
-@@ -1384,7 +1384,7 @@ static void ui_send_dtmf_info()
+@@ -1384,7 +1384,7 @@
      } else {
          int call = current_call;
          pj_status_t status;
@@ -324,7 +351,7 @@ index 7472fb2..004f2a8 100644
          pjsua_call_send_dtmf_param param;
  
          if (!simple_input("DTMF strings to send (0-9*#A-B)", buf,
-@@ -1409,8 +1409,8 @@ static void ui_send_dtmf_info()
+@@ -1409,8 +1409,8 @@
  
  static void ui_send_arbitrary_request()
  {
@@ -335,7 +362,7 @@ index 7472fb2..004f2a8 100644
      char *uri;
      input_result result;
      pj_str_t tmp;
-@@ -1518,7 +1518,7 @@ static void ui_sleep(char menuin[])
+@@ -1518,7 +1518,7 @@
  
  static void ui_subscribe(char menuin[])
  {
@@ -344,7 +371,7 @@ index 7472fb2..004f2a8 100644
      input_result result;
  
      ui_input_url("(un)Subscribe presence of", buf, sizeof(buf), &result,
-@@ -1544,7 +1544,7 @@ static void ui_subscribe(char menuin[])
+@@ -1544,7 +1544,7 @@
  
  static void ui_subscribe_dlg_event(pj_bool_t sub)
  {
@@ -353,7 +380,7 @@ index 7472fb2..004f2a8 100644
      input_result result;
  
      ui_input_url("(un)Subscribe dialog event of", buf, sizeof(buf), &result,
-@@ -1753,8 +1753,8 @@ static void ui_conf_connect(char menuin[])
+@@ -1753,8 +1753,8 @@
  
  static void ui_adjust_volume()
  {
@@ -364,7 +391,7 @@ index 7472fb2..004f2a8 100644
      snprintf(buf, sizeof(buf), "Adjust mic level: [%4.1fx] ",
               app_config.mic_level);
      if (simple_input(buf,text,sizeof(text))) {
-@@ -1890,7 +1890,7 @@ static void ui_send_rtt()
+@@ -1890,7 +1890,7 @@
  void legacy_main(void)
  {
      char menuin[80];
@@ -372,4 +399,18 @@ index 7472fb2..004f2a8 100644
 +    char buf[512];
  
      keystroke_help();
+ 
+diff --git a/pjsip/src/pjsua-lib/pjsua_vid.c b/pjsip/src/pjsua-lib/pjsua_vid.c
+--- a/pjsip/src/pjsua-lib/pjsua_vid.c
++++ b/pjsip/src/pjsua-lib/pjsua_vid.c
+@@ -3535,8 +3535,8 @@
+ 
+ #define AVI_REC_FILE_MAX_SIZE   5  /* 5Mb */
+ #define AVI_REC_FILE_FMT        PJMEDIA_FORMAT_I420
+-#define AVI_REC_FILE_WIDTH      320
+-#define AVI_REC_FILE_HEIGHT     240
++#define AVI_REC_FILE_WIDTH      400
++#define AVI_REC_FILE_HEIGHT     288
+ #define AVI_REC_FILE_FPS_NUM    15
+ #define AVI_REC_FILE_FPS_DENUM  1
  

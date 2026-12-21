@@ -159,9 +159,9 @@ inherently interactive (a running emulator, a pairing flow you click through), s
 one-click AIO for *that* step is hand-waving. Everything on either side of it is scripted.
 
 Past the `REGISTER`, the always-on client lives in [`service/`](service/) and needs the video build
-of pjsua with the patch in [`pjsua-patch/`](pjsua-patch/). That build uses a newer pjproject
-revision than the `2.17` tag `00-setup-toolchain.sh` checks out. The base commit and the extra
-build settings are in [`pjsua-patch/README.md`](pjsua-patch/README.md).
+of pjsua with the patch in [`pjsua-patch/`](pjsua-patch/). That build uses the
+pjproject `2.18` tag, not the `2.17` one `00-setup-toolchain.sh` checks out. The base revision and
+the extra build settings are in [`pjsua-patch/README.md`](pjsua-patch/README.md).
 
 ---
 
@@ -563,6 +563,26 @@ If `avg_frame_rate` and the header `r_frame_rate` disagree, believe `nb_frames` 
 there. A short fallback — `-sseof -0.5` for the last frame — covers rings so brief the stream is
 cut before frame 10 exists.
 
+### Don't wait for the end of the call
+
+The obvious design extracts the photo once pjsua closes the AVI, which means the end of the ring: up
+to 30 s after the button press, with the visitor possibly gone by the time the notification lands.
+The file doesn't have to be finished, though. The client reads the start of the **growing** AVI and
+pipes it into `ffmpeg`, which returns frame 10 as soon as it is on disk:
+
+```bash
+head -c 6000000 ring.avi | ffmpeg -f avi -i pipe:0 -vf "select='eq(n,10)'" -frames:v 1 -q:v 2 out.jpg
+```
+
+For this door station's 400×288 raw video, frame 10 sits within the first 2 MB or so. On the bench,
+with a second pjsua playing the door, the photo came out 2–3 s after the ring. At the real door,
+expect at least the ~4 s frame 10 takes to arrive; that hasn't been timed yet. If the early
+extraction fails, the finished AVI still gives the photo at the end of the call.
+
+The picture size matters too. pjsua's AVI recorder is hard-coded to 320×240 while this panel sends
+400×288, so the photo was scaled down and distorted. The [patch](pjsua-patch/) records at the native
+size.
+
 ### Wiring it into Home Assistant over MQTT
 
 Decode the chosen frame to JPEG in a worker thread (a small bounded queue is enough — rings are
@@ -699,7 +719,11 @@ companion service tails it, pipes it into `ffmpeg`, and republishes it as RTSP t
   `ffmpeg` encodes it to AAC next to the video. You hear the entrance, not just see it.
 - **The door hangs up after about a minute.** An outgoing call to the door station is cut by the
   device itself after ~63 s (measured, repeatable). That's the device's limit, not a bug to fix;
-  the HA switch simply follows the real end of the call.
+  the HA switch simply follows the real end of the call. The client also has its own cap (180 s) in
+  case the end of the call is ever missed.
+- **Ride out short network gaps.** The companion waits 10 s without new data before it stops, or
+  about one second if a newer call has started recording. It also kills an `ffmpeg` that stops accepting
+  data for 8 s. Otherwise the companion would block forever on a write and miss every later call.
 - **A dashboard card that only exists during the call.** Outside a call the stream does not
   exist, so any card that keeps polling it fills the HA log with 404 / timeout / EOF errors. A
   card with a `visibility` condition on the live switch is *removed from the page* while hidden,
@@ -800,7 +824,8 @@ call: accept the `INVITE` instead of just recording the early-media, play back a
 record whatever the visitor says, then hang up and ship the recording out (e.g. as a voice message).
 The call-control side of this — answer, play an announcement, record a separate file per call,
 hang up — is the same `pjsua` client used throughout this project, just driven a step further than
-the record-only path in §9.
+the record-only path in §9. It picks up after 10 s (`REP_ANSWER_S`). Anyone slower than that on the
+indoor unit loses the race, so tune it.
 
 This is **proven**: a real test at the door, visitor speaking, audio both ways confirmed clean
 (no packet loss on either leg), announcement played correctly, the recorded message captured and
@@ -808,6 +833,11 @@ delivered — all on one call, end to end. What's still rough:
 
 - **No transcription** — the message ships as audio, by design, not because speech-to-text would
   be hard to bolt on. Doing that well is future work.
+- **Finding the call's audio port.** pjsua's `cl` command lists the conference ports, and the first
+  version took "the slot that wasn't there when idle" as the call. pjsua also opens a port for the
+  AVI writer (`aviw`) and reuses freed slot numbers, so sometimes the greeting went into the video
+  file: the visitor heard nothing and the message was empty. The call's port is the one whose name
+  is the SIP URI. Match on that.
 - **Audio levels and filtering** are still being tuned call to call; the announcement and the
   recording both needed hand-tuned gain/EQ to sound right, and that tuning isn't finished.
 - **Gating on presence** (only answer when nobody is home) is currently automation glue outside
@@ -830,6 +860,11 @@ answering machine, so a review focused on what could wedge it:
   instead of crashing when the broker comes up after it.
 - **No ghost calls.** Call records are timestamped, and stale ones are purged before a new live
   view starts.
+- **Everything is tied to a call id.** Rings, their photo and their outcome follow pjsua's call id
+  rather than "the last call", and each live view has its own number, so a late timer can't hang up
+  the next call.
+- **Every ring gets an outcome.** A ring can end without a `CANCEL` (a `BYE`, a lost connection).
+  The outcome is published anyway, once.
 
 ### Smaller remaining items
 

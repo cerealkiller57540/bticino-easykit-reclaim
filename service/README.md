@@ -14,7 +14,7 @@ pjproject, and seen your own `REGISTER` get a `200 OK`.
 | Feature | README section | MQTT |
 | --- | --- | --- |
 | Ring detection | §9 | `bticino/sonnette/state` → `ring` |
-| Visitor photo on ring | §9 | `bticino/portier/photo` (base64 JPEG, retained), `bticino/portier/photo/event` (file name, not retained) |
+| Visitor photo on ring | §9 | `bticino/portier/photo` (base64 JPEG, retained), `bticino/portier/photo/event` (JSON `{"fichier", "debut"}`, not retained) |
 | Outcome of each call | §9 | `bticino/portier/appel` (JSON, retained) |
 | Local door/gate/light opening | §8 | `bticino/portier/cmd`, payload = a key of `open_targets` (**never retained**) |
 | Answering machine | §11 | `bticino/repondeur/set` (`ON`/`OFF`), `.../state` (retained), `.../message` (JSON `{"ogg_b64", "duree_s", "debut"}`) |
@@ -26,6 +26,7 @@ the keys of `open_targets`, one button per key.
 
 Topic names, the `open_targets` keys (`gache` = door lock, `portail` = gate, `lumiere` = light)
 and the JSON field names are in French. The code, comments and log messages are in English.
+A few short words inside log lines are French too (the reason a live stopped, for example).
 These names were left as they are on purpose: the author's Home Assistant entities and
 automations depend on them, and the published files stay identical to the deployed ones. Rename
 them if you like.
@@ -48,10 +49,9 @@ service/
 ## Requirements
 
 - **The patched pjsua** from [`../pjsua-patch/`](../pjsua-patch/), built against mbedTLS 3.6.x
-  with video and ffmpeg enabled. It adds one AVI per call and, on the outgoing live call, the door
-  station address plus a `sendrecv` video offer.
-- `python3`, `python3-paho-mqtt` (1.x or 2.x), `ffmpeg` and `ffprobe`,
-  `stdbuf` (coreutils).
+  with video and ffmpeg enabled. It adds one AVI per call at the panel's native 400×288 and, on the
+  outgoing live call, the door station address plus a `sendrecv` video offer.
+- `python3`, `python3-paho-mqtt` (1.x or 2.x), `ffmpeg`, `stdbuf` (coreutils).
 - An MQTT broker with an **ACL** on `bticino/portier/cmd` (see §9: that topic drives a relay).
 - For the live view only: [go2rtc](https://github.com/AlexxIT/go2rtc) on the same host, with an empty
   stream named `portier` that accepts RTSP publishing on `127.0.0.1:8554`. In Home Assistant, a
@@ -72,7 +72,7 @@ another one):
 ~/bticino-proof/
   bticino_doorbell.py
   bticino_live.py
-  pjsua-btck-avi-sendrecv            the patched binary (a stable copy, outside the build tree)
+  pjsua-btck-2.18-r2                 the patched binary (a stable copy, outside the build tree)
   pjproject/pjsip-apps/bin/pjsua-x86_64-pc-linux-gnu   fallback: stock pjsua, ring only
   repondeur/annonce_prod.wav         the answering-machine greeting
   avi_debug/                         only used with BTCK_DEBUG_KEEP=1
@@ -86,8 +86,8 @@ photo, no answering machine and no live view, and the only sign is one log line.
 file is the hash of the author's build. Yours will be different, so set it:
 
 ```bash
-cp <pjproject>/pjsip-apps/bin/pjsua-x86_64-pc-linux-gnu ~/bticino-proof/pjsua-btck-avi-sendrecv
-sha256sum ~/bticino-proof/pjsua-btck-avi-sendrecv | cut -c1-16
+cp <pjproject>/pjsip-apps/bin/pjsua-x86_64-pc-linux-gnu ~/bticino-proof/pjsua-btck-2.18-r2
+sha256sum ~/bticino-proof/pjsua-btck-2.18-r2 | cut -c1-16
 # put that value in PJSUA_SHA16 in bticino_doorbell.py
 ```
 
@@ -155,7 +155,9 @@ the few milliseconds of drift per call.
 
 These are not published here, because they are specific to the author's house. You write them yourself:
 
-- an automation on `bticino/portier/photo/event` (for example, send the photo as a notification);
+- an automation on `bticino/portier/photo/event` (for example, send the photo as a notification).
+  `debut` is the same text as in `bticino/portier/appel`, so you can match a photo with the outcome
+  of its call, which normally arrives later;
 - a consumer for `bticino/repondeur/message`, which decodes `ogg_b64` and sends the Ogg/Opus clip
   wherever you want it;
 - whatever switches the answering machine on when nobody is home (see the presence trap in §11);
@@ -170,7 +172,7 @@ These are not published here, because they are specific to the author's house. Y
 | `RUNTIME_DIRECTORY` | doorbell | set by systemd (`/run/bticino`); `/dev/shm/bticino` on the bench |
 | `BTCK_SITE` | doorbell | path to `site.json` in bench mode |
 | `BTCK_DEBUG_KEEP=1` | doorbell | keep each ring's AVI in `BTCK_DEBUG_DIR` (timing measurements; off by default) |
-| `BTCK_DEBUG_DIR`, `BTCK_FFPROBE` | doorbell | where those AVIs go, which ffprobe to use |
+| `BTCK_DEBUG_DIR` | doorbell | where those AVIs go |
 | `BTCK_LIVE_DIR` | live | where the call AVIs appear (default `/run/bticino`) |
 | `BTCK_LIVE_URL` | live | RTSP publish URL (default `rtsp://127.0.0.1:8554/portier`) |
 
@@ -179,9 +181,17 @@ pjsua. Never put it on a command line.
 
 ## Things to know
 
-- **`REP_DIAG = True` is a temporary diagnostic.** During an answering-machine call it copies the
-  pjsua output to the log, without the SIP and SDP lines, which carry the SRTP keys. It was left on
-  to investigate one silent answer. Set it to `False` once your answering machine behaves.
+- **Upgrading from an earlier version of this repo:** `bticino/portier/photo/event` used to carry a
+  bare file name and is now JSON, so update the automation that reads it. The binary name and
+  `PJSUA_SHA16` changed as well: rebuild with the current patch.
+- **The answering machine picks up after 10 s** (`REP_ANSWER_S`), then records up to 30 s
+  (`REP_MSG_S`). Anyone slower than that on the indoor unit loses the race, so tune it.
+- **A live call blocks the photo of a ring.** Only one call owns the recorder. If someone rings
+  while the live view is on, the ring and its outcome are still published, but without a photo.
+- **A live call is capped.** The client hangs up after 180 s (`LIVE_MAX_S`) if nothing else ended
+  the call, and gives up after 10 s (`LIVE_BIND_S`) if pjsua never placed it.
+- **`REP_DIAG` is a diagnostic, off by default.** Set to `True`, it copies the pjsua output to the
+  log during an answering-machine call, without the SIP and SDP lines, which carry the SRTP keys.
 - **Logs are scrubbed.** `log()` masks every `inline:` SRTP key and every UUID before it writes to
   journald. Keep that if you add log lines: the live call's INVITE carries the door station's
   deviceAddr.
@@ -190,6 +200,10 @@ pjsua. Never put it on a command line.
 - **Timings are measured on one device.** Examples: 29.7 s for an unanswered ring, about 18 s for
   the CANCEL when someone answers on the indoor unit, about 63 s before the door hangs up an
   outgoing call, and frame 10 for the photo. Measure yours before you trust them.
+- **What has been tested.** The current version ran a bench of ten call scenarios between two local
+  pjsua instances (cancelled, answered, cut during the greeting, live, ring during a live, and so
+  on), and two real live calls at the door. The early photo and the 10 s pick-up have not yet been
+  through a real ring.
 
 ## License
 
