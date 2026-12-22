@@ -19,6 +19,7 @@ pjproject, and seen your own `REGISTER` get a `200 OK`.
 | Local door/gate/light opening | §8 | `bticino/portier/cmd`, payload = a key of `open_targets` (**never retained**) |
 | Answering machine | §11 | `bticino/repondeur/set` (`ON`/`OFF`), `.../state` (retained), `.../message` (JSON `{"ogg_b64", "duree_s", "debut"}`) |
 | Live view of the entrance | §10 | `bticino/live/set` (`ON`/`OFF`), `.../state` |
+| Live view ready to play (`ON` once go2rtc has the stream: make a dashboard card wait for this one) | §10 | `bticino/live/pret` |
 | Availability | — | `bticino/sonnette/availability` (`online` only once `REGISTER` has succeeded) |
 
 All entities are created by MQTT Discovery under `homeassistant/...`. The open buttons come from

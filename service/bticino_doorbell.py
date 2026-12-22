@@ -34,6 +34,7 @@ import sys
 import queue
 import threading
 import time
+import urllib.request
 
 import paho.mqtt.client as mqtt
 
@@ -133,6 +134,7 @@ REP_PLAY = REP_DIR + "/annonce_prod.wav"     # 16 kHz mono s16, silence at head 
 REP_REC = os.path.join(RUN_DIR, "repondeur_rec.wav")   # ONE file for all calls
 REP_ANSWER_S = 10.0
 REP_MSG_S = 30.0
+REP_SLOT_S = 3.5        # call port still not listed this long after the 200 -> hang up
 # The pjmedia WAV writer buffers up to 4000 bytes: they belong to the previous
 # call and are flushed at the start of the next one -> skip them.
 REP_SKIP_B = 4000
@@ -159,6 +161,11 @@ REP_PLAY_S = 0.0
 T_LIVE_SET = "bticino/live/set"
 T_LIVE_STATE = "bticino/live/state"      # retained for HA; never read back here
 T_LIVE_DISCO = "homeassistant/switch/bticino_live/config"
+# ON once go2rtc really has the live. A player opened before that gets a 404 and HA only
+# retries 10 s later: the dashboard card must wait for this entity, not for the switch.
+T_READY_STATE = "bticino/live/pret"
+T_READY_DISCO = "homeassistant/binary_sensor/bticino_live_pret/config"
+GO2RTC_API = os.environ.get("BTCK_GO2RTC", "http://127.0.0.1:1984/api/streams?src=portier")
 CALL_STALE_S = 300.0      # a call id with no new state for this long is a ghost
 LIVE_MAX_S = 180.0        # hard cap on a live (hangs up even if nothing else closes it)
 LIVE_BIND_S = 10.0        # no CALLING this long after the "m" = pjsua made no call
@@ -269,6 +276,7 @@ class State:
         self.live_gen = 0           # one number per live: a late timer must not hit the next one
         self.live_timers = []       # LIVE_MAX_S and LIVE_BIND_S timers of the current live
         self.live_last = 0.0        # monotonic() of the last toggle (debounce)
+        self.live_ready = False     # go2rtc has the stream of the current live
         self.calls = {}             # live call id -> monotonic() of the last state seen
                                     # (guard: no live while a ring is up)
 
@@ -283,6 +291,7 @@ class Ring:
         self.debut = time.strftime("%Y-%m-%dT%H:%M:%S%z")
         self.cancelled = False      # CANCEL received: the outcome comes from its Reason
         self.answered = False       # taken by the answering machine
+        self.confirmed = threading.Event()   # CONFIRMED seen (ACK received)
         self.done = threading.Event()   # DISCONNECTED seen
 
 
@@ -723,6 +732,55 @@ def publish_live_switch(cli):
     cli.publish(T_LIVE_DISCO, json.dumps(disco), qos=1, retain=True)
 
 
+def publish_live_ready(cli):
+    disco = {
+        "name": "Live pr\u00eat",
+        "unique_id": "bticino_live_pret_local",
+        "state_topic": T_READY_STATE,
+        "payload_on": "ON",
+        "payload_off": "OFF",
+        "icon": "mdi:video-check",
+        "availability_topic": T_AVAIL,
+        "payload_available": "online",
+        "payload_not_available": "offline",
+        "device": {
+            "identifiers": ["bticino_easykit_25"],
+            "name": "Portier BTicino EasyKit",
+            "manufacturer": "BTicino/Legrand",
+            "model": "Door Entry EASY KIT",
+        },
+    }
+    cli.publish(T_READY_DISCO, json.dumps(disco), qos=1, retain=True)
+
+
+def go2rtc_has_stream():
+    """True if a publisher is connected. An idle stream lists one producer without media."""
+    try:
+        with urllib.request.urlopen(GO2RTC_API, timeout=1) as r:
+            producers = json.load(r).get("producers") or []
+        return any(p.get("medias") for p in producers)
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
+def live_ready_worker(cli, state):
+    """DEDICATED thread: mirrors "live up AND stream published" on T_READY_STATE. Driven by
+    live_alive alone, so every way a live can end also turns it OFF."""
+    while True:
+        with state.lock:
+            alive, ready, gen = state.live_alive, state.live_ready, state.live_gen
+        want = alive and (ready or go2rtc_has_stream())
+        if want != ready:
+            with state.lock:
+                # the live may have ended while go2rtc was answering
+                want = want and state.live_alive and state.live_gen == gen
+                changed = want != state.live_ready
+                state.live_ready = want
+            if changed:
+                cli.publish(T_READY_STATE, "ON" if want else "OFF", qos=1, retain=True)
+        time.sleep(0.1 if alive and not want else 0.25)
+
+
 def live_clear(state):
     """Forgets the current live and cancels its timers. Caller holds state.lock."""
     for t in state.live_timers:
@@ -972,8 +1030,10 @@ def main():
         publish_live_switch(client)
         client.subscribe(T_LIVE_SET, qos=1)
         with state.lock:
-            on = state.live_on
+            on, ready = state.live_on, state.live_ready
         client.publish(T_LIVE_STATE, "ON" if on else "OFF", qos=1, retain=True)
+        publish_live_ready(client)
+        client.publish(T_READY_STATE, "ON" if ready else "OFF", qos=1, retain=True)
 
     try:
         cli = mqtt.Client(
@@ -1100,6 +1160,7 @@ def main():
     pending_avi = None  # (path, timer): finalised AVI waiting for the DISCONNECTED
     rep_q = queue.Queue(maxsize=4)
     threading.Thread(target=rep_worker, args=(cli, rep_q), daemon=True).start()
+    threading.Thread(target=live_ready_worker, args=(cli, state), daemon=True).start()
 
     # Finalised AVI (DONE) waiting to be resolved by call id. Shared with the fallback
     # Timer: protected by its own lock, a path is resolved only once.
@@ -1143,6 +1204,30 @@ def main():
         time.sleep(1.5)
         with state.lock:
             return list(rep["cl"])
+
+    def rep_call_slots(ring):
+        """Conference slots of the answered call, as soon as pjsua lists them. A set: two
+        overlapping "cl" listings print the same port twice."""
+        t0 = time.monotonic()
+        # Before the ACK the caller may not be listening yet. 2 s without a CONFIRMED
+        # line: go on anyway, the call may have been bound to no Ring id.
+        while not (ring.confirmed.is_set() or ring.done.is_set() or time.monotonic() - t0 > 2.0):
+            ring.confirmed.wait(0.05)
+        with state.lock:
+            rep["cl"] = []
+        sent = None
+        while not ring.done.is_set() and time.monotonic() - t0 < REP_SLOT_S:
+            if sent is None or time.monotonic() - sent > 0.3:
+                rep_send("cl")
+                sent = time.monotonic()
+            time.sleep(0.05)
+            with state.lock:
+                found = any(" sip" in line for _, line in rep["cl"])
+            if found:
+                time.sleep(0.15)   # rest of the listing: a second call port must be seen
+                break
+        with state.lock:
+            return sorted({p for p, line in rep["cl"] if " sip" in line})
 
     def rep_init():
         # conference slots of the player/recorder, read once pjsua is registered
@@ -1210,8 +1295,8 @@ def main():
 
         try:
             log("answering machine: answered (200)")
-            ended = ring.done.wait(2.0)
-            ports = [] if ended else rep_conf_list()
+            t_ans = time.monotonic()
+            new = rep_call_slots(ring)
             with state.lock:
                 known = list(rep["rest"])
                 play, rec = rep["play"], rep["rec"]
@@ -1219,7 +1304,6 @@ def main():
             # AVI writer port ("aviw") for the call and reuses freed slot numbers,
             # so "the slot not seen at idle" was sometimes the AVI writer (greeting
             # sent into the video file, 0-byte message) or a reused call slot.
-            new = [p for p, line in ports if " sip" in line]
             if ring.done.is_set():
                 log("answering machine: caller gone before the greeting")
             elif len(new) != 1:
@@ -1230,6 +1314,7 @@ def main():
                     log(f"diag: cc {play} {call} (known {known})")
                 rep_send(f"cc {play} {call}")
                 t_play = time.monotonic()
+                log(f"answering machine: greeting started {t_play - t_ans:.2f} s after the 200")
                 if ring.done.wait(REP_PLAY_S):
                     log("answering machine: caller gone during the greeting")
                     outcome()
@@ -1336,6 +1421,8 @@ def main():
                     hung = False
                     with state.lock:
                         state.calls[cid] = time.monotonic()
+                        if st == "CONFIRMED" and cid in rings:
+                            rings[cid].confirmed.set()
                         # CALLING = start of an OUTGOING call (only the live makes one
                         # here). If a live is waiting for a call id, bind it.
                         if st == "CALLING":

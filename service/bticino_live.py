@@ -37,8 +37,12 @@ FFMPEG = [
     # the pipe's 50 ms bursts without gaps. "?" = no failure if the AVI has no audio.
     "-map", "0:v:0", "-map", "0:a:0?",
     "-af", "aresample=async=1:min_hard_comp=0.5", "-c:a", "aac", "-b:a", "32k", "-ar", "16000", "-ac", "1",
-    "-fps_mode", "passthrough", "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-tune", "zerolatency",
-    "-g", "10", "-pix_fmt", "yuv420p",
+    # 50 fps by repeating frames (the door station sends ~15): HA opens a generic camera
+    # through ffmpeg, which reads about 40 frames before it outputs anything. Repeated frames
+    # cost almost nothing to encode and cut that wait from ~3.6 s to ~1.7 s.
+    # A filter, not "-r 50 -fps_mode cfr": cfr drops every frame on wall-clock timestamps.
+    "-vf", "fps=50", "-fps_mode", "passthrough", "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-tune", "zerolatency",
+    "-g", "25", "-pix_fmt", "yuv420p",
     "-rtsp_transport", "tcp", "-f", "rtsp", RTSP_URL,
 ]
 
